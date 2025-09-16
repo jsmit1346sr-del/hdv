@@ -1,0 +1,273 @@
+mvp-cv-sender/
+├─ backend/
+│  ├─ package.json
+│  ├─ server.js
+│  ├─ send.js
+│  ├─ imap-listener.js
+│  ├─ storage/         (uploads y db.json para MVP)
+│  └─ Dockerfile
+├─ frontend/
+│  ├─ index.html
+│  └─ Dockerfile
+├─ docker-compose.yml
+└─ README.md
+{
+  "name": "cv-sender-mvp",
+  "version": "0.1.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5",
+    "@sendgrid/mail": "^7.8.0",
+    "node-cron": "^3.0.2",
+    "imapflow": "^1.0.60",
+    "nodemailer": "^6.9.3",
+    "lowdb": "^3.0.0",
+    "shortid": "^2.2.16"
+  }
+}
+// server.js - MVP
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const sendModule = require('./send');
+const { startImap } = require('./imap-listener');
+const nodeCron = require('node-cron');
+const shortid = require('shortid');
+
+// simple lowdb-like storage (file db)
+const DB_FILE = path.join(__dirname,'storage','db.json');
+if(!fs.existsSync(path.join(__dirname,'storage'))){
+  fs.mkdirSync(path.join(__dirname,'storage'));
+}
+if(!fs.existsSync(DB_FILE)){
+  fs.writeFileSync(DB_FILE, JSON.stringify({ recipients: [], sends: [], cvfiles: [] }, null, 2));
+}
+function readDB(){ return JSON.parse(fs.readFileSync(DB_FILE)); }
+function writeDB(data){ fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2)); }
+
+const upload = multer({ dest: path.join(__dirname,'storage') });
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, '..', 'frontend')));
+
+// Upload CV
+app.post('/api/upload-cv', upload.single('cv'), (req, res) => {
+  const db = readDB();
+  const id = shortid.generate();
+  const fileRecord = { id, originalname: req.file.originalname, path: req.file.path, uploadedAt: new Date().toISOString() };
+  db.cvfiles.push(fileRecord); writeDB(db);
+  res.json({ ok: true, file: fileRecord });
+});
+
+// Add recipients (array of {name,email,empresa,puesto,cvId})
+app.post('/api/recipients', (req,res) => {
+  const db = readDB();
+  const items = req.body.map(r => ({ id: shortid.generate(), ...r, createdAt: new Date().toISOString(), status: 'pending' }));
+  db.recipients.push(...items); writeDB(db);
+  res.json({ ok:true, added: items.length });
+});
+
+// List recipients / sends
+app.get('/api/status', (req,res) => {
+  const db = readDB();
+  res.json(db);
+});
+
+// Simple endpoint to trigger the scheduled job manually (for tests)
+app.post('/api/trigger-send', async (req,res) => {
+  try {
+    await dailySendJob();
+    res.json({ ok:true });
+  } catch(e){ res.status(500).json({ ok:false, error: e.message }); }
+});
+
+// The daily job (throttled: MAX_PER_DAY env)
+const MAX_PER_DAY = Number(process.env.MAX_PER_DAY) || 50;
+const WAIT_MS = Number(process.env.WAIT_MS) || 3000; // ms between sends
+async function dailySendJob(){
+  const db = readDB();
+  const pending = db.recipients.filter(r => r.status === 'pending').slice(0, MAX_PER_DAY);
+  for(const rec of pending){
+    try {
+      // find cv path
+      const cv = db.cvfiles.find(c=>c.id===rec.cvId) || db.cvfiles[0];
+      if(!cv) throw new Error('no cv uploaded');
+      const text = `Hola ${rec.name || ''},\nAdjunto mi hoja de vida para la vacante de ${rec.puesto || ''} en ${rec.empresa || ''}.\nSaludos.`;
+      await sendModule.sendCV(rec.email, `Postulación: ${rec.puesto || 'vacante'} - ${rec.empresa || ''}`, text, cv.path);
+      rec.status = 'sent'; rec.sentAt = new Date().toISOString();
+      db.sends.push({ id: shortid.generate(), recId: rec.id, email: rec.email, empresa: rec.empresa, puesto: rec.puesto, sentAt: rec.sentAt });
+      writeDB(db);
+      await new Promise(r=>setTimeout(r, WAIT_MS));
+    } catch(e){
+      console.error('send error', e);
+      rec.status = 'error'; rec.error = e.message;
+      writeDB(db);
+    }
+  }
+}
+
+nodeCron.schedule('0 9 * * *', async () => { // everyday 09:00 server time
+  console.log('Running daily send job');
+  await dailySendJob();
+});
+
+// Start IMAP listener to detect responses
+startImap(DB_FILE).catch(e=>console.error('IMAP start error', e));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, ()=> console.log(`Server started on ${PORT}`));
+// send.js
+const sgMail = require('@sendgrid/mail');
+const fs = require('fs');
+const path = require('path');
+
+if(!process.env.SENDGRID_API_KEY) throw new Error('SENDGRID_API_KEY missing');
+sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+
+async function sendCV(to, subject, text, cvPath){
+  const attachment = fs.readFileSync(cvPath).toString('base64');
+  const msg = {
+    to,
+    from: process.env.SEND_FROM || 'no-reply@tudominio.com', // must be verified / domain-authenticated
+    subject,
+    text,
+    attachments: [
+      {
+        content: attachment,
+        filename: 'CV.pdf',
+        type: 'application/pdf',
+        disposition: 'attachment'
+      }
+    ],
+    mail_settings: {
+      sandbox_mode: { enable: (process.env.SEND_SANDBOX === 'true') }
+    }
+  };
+  const res = await sgMail.send(msg);
+  return res;
+}
+
+module.exports = { sendCV };
+// imap-listener.js
+const { ImapFlow } = require('imapflow');
+const fs = require('fs');
+
+async function startImap(dbFile){
+  // read config from env
+  const client = new ImapFlow({
+    host: process.env.IMAP_HOST,
+    port: Number(process.env.IMAP_PORT) || 993,
+    secure: (process.env.IMAP_SECURE !== 'false'),
+    auth: {
+      user: process.env.IMAP_USER,
+      pass: process.env.IMAP_PASS
+    }
+  });
+
+  await client.connect();
+  console.log('IMAP connected');
+
+  // lock mailbox and listen for new messages via IDLE
+  await client.mailboxOpen('INBOX');
+  client.on('exists', async () => {
+    // fetch unseen messages
+    for await (let message of client.fetch('1:*', { envelope: true, flags: true, source: true })) {
+      if(message.flags && message.flags.includes('\\Seen')) continue;
+      const from = message.envelope.from && message.envelope.from[0] && message.envelope.from[0].address;
+      const subject = message.envelope.subject || '';
+      const date = message.envelope.date || new Date();
+      // mark as seen
+      await client.messageFlagsAdd(message.uid, ['\\Seen']);
+      // append to db file: responses
+      const db = JSON.parse(fs.readFileSync(dbFile));
+      db.responses = db.responses || [];
+      db.responses.push({ id: Date.now()+Math.random(), from, subject, date: date.toISOString(), raw: '...' });
+      fs.writeFileSync(dbFile, JSON.stringify(db, null, 2));
+      console.log('New response from', from, subject);
+    }
+  });
+
+  // keep alive
+  client.on('close', ()=> console.log('IMAP closed'));
+  client.on('error', err => console.error('IMAP error', err));
+}
+
+module.exports = { startImap };
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>CV Sender MVP</title></head>
+<body>
+  <h1>CV Sender - MVP</h1>
+
+  <h2>Subir CV (PDF)</h2>
+  <form id="uploadForm" enctype="multipart/form-data">
+    <input type="file" name="cv" accept="application/pdf" required />
+    <button type="submit">Subir</button>
+  </form>
+
+  <h2>Añadir destinatarios (JSON)</h2>
+  <p>Ejemplo JSON: [{ "name":"Juan", "email":"juan@ej.com", "empresa":"Empresa", "puesto":"Ingeniero", "cvId":"<idCV>" }]</p>
+  <textarea id="recTxt" rows="6" cols="80"></textarea><br/>
+  <button id="addRec">Añadir</button>
+
+  <h2>Acciones</h2>
+  <button id="trigger">Forzar envío</button>
+  <pre id="status"></pre>
+
+<script>
+document.getElementById('uploadForm').onsubmit = async (e)=>{
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const resp = await fetch('/api/upload-cv', { method:'POST', body: fd });
+  const j = await resp.json();
+  alert('CV subido id: '+ j.file.id);
+};
+document.getElementById('addRec').onclick = async ()=>{
+  const txt = document.getElementById('recTxt').value;
+  const data = JSON.parse(txt);
+  const resp = await fetch('/api/recipients', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data) });
+  alert('Añadidos');
+};
+document.getElementById('trigger').onclick = async ()=>{
+  await fetch('/api/trigger-send', { method:'POST' });
+  alert('Job ejecutado');
+};
+async function loadStatus(){
+  const res = await fetch('/api/status');
+  const j = await res.json();
+  document.getElementById('status').textContent = JSON.stringify(j, null, 2);
+}
+setInterval(loadStatus, 5000);
+loadStatus();
+</script>
+</body>
+</html>
+version: '3.8'
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "3000:3000"
+    environment:
+      - SENDGRID_API_KEY=${SENDGRID_API_KEY}
+      - SEND_FROM=${SEND_FROM}
+      - IMAP_HOST=${IMAP_HOST}
+      - IMAP_PORT=${IMAP_PORT}
+      - IMAP_USER=${IMAP_USER}
+      - IMAP_PASS=${IMAP_PASS}
+      - MAX_PER_DAY=50
+      - WAIT_MS=3000
+    volumes:
+      - ./backend/storage:/usr/src/app/storage
+FROM node:18-alpine
+WORKDIR /usr/src/app
+COPY package.json package-lock.json* ./
+RUN npm install --production
+COPY . .
+EXPOSE 3000
+CMD ["node","server.js"]
